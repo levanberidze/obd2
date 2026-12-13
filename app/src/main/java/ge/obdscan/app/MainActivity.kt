@@ -17,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -68,6 +69,32 @@ class Vm(private val ctx: Context, private val scope: CoroutineScope) {
     var mil by mutableStateOf<Boolean?>(null)
     val live = mutableStateMapOf<String, String>()
     var history by mutableStateOf(History.load(ctx))
+
+    val chat = mutableStateListOf<Pair<String, String>>() // როლი ("user"/"assistant") და ტექსტი
+    var aiBusy by mutableStateOf(false)
+    var aiLeft by mutableStateOf<Int?>(null)
+
+    fun ask(text: String) {
+        val q = text.trim()
+        if (q.isEmpty() || aiBusy) return
+        chat += "user" to q
+        aiBusy = true
+        scope.launch {
+            try {
+                val msgs = chat.toList()
+                val cs = codes + pending
+                val lv = live.toMap()
+                val r = withContext(Dispatchers.IO) { Ai.ask(ctx, msgs, cs, lv) }
+                chat += "assistant" to r.reply
+                aiLeft = r.remaining
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (chat.isNotEmpty()) chat.removeAt(chat.lastIndex)
+                error = e.message ?: "AI მრჩეველთან კავშირი ვერ მოხერხდა"
+            }
+            aiBusy = false
+        }
+    }
 
     private var obd: Obd? = null
     private val lock = Mutex()
@@ -164,7 +191,7 @@ fun App(vm: Vm) {
             containerColor = Bg,
             bottomBar = {
                 NavigationBar(containerColor = CardC) {
-                    listOf("🔍" to "სკანირება", "📊" to "მონაცემები", "🕘" to "ისტორია").forEachIndexed { i, p ->
+                    listOf("🔍" to "სკანირება", "📊" to "მონაცემები", "🤖" to "AI", "🕘" to "ისტორია").forEachIndexed { i, p ->
                         NavigationBarItem(
                             selected = tab == i, onClick = { tab = i },
                             icon = { Text(p.first, fontSize = 20.sp) }, label = { Text(p.second) }
@@ -178,7 +205,8 @@ fun App(vm: Vm) {
                 Spacer(Modifier.height(14.dp))
                 when (tab) {
                     0 -> ScanTab(vm)
-                    1 -> LiveTab(vm)
+                    1 -> LiveTab(vm) { vm.ask(it); tab = 2 }
+                    2 -> AiTab(vm)
                     else -> HistoryTab(vm)
                 }
             }
@@ -322,7 +350,7 @@ fun ScanTab(vm: Vm) {
 }
 
 @Composable
-fun LiveTab(vm: Vm) {
+fun LiveTab(vm: Vm, onAsk: (String) -> Unit) {
     LaunchedEffect(vm.connected) {
         while (isActive && vm.connected) { vm.pollLive(); delay(300) }
     }
@@ -330,7 +358,21 @@ fun LiveTab(vm: Vm) {
     val rows = PIDS.map { Triple(it.name, vm.live[it.name], it.unit) } + Triple(VOLT, vm.live[VOLT], "V")
     val shown = rows.filter { it.second != null }
     if (shown.isEmpty()) { Text("მონაცემები იტვირთება…", color = Mut); return }
+    val alerts = Alerts.check(vm.live)
     LazyColumn(Modifier.fillMaxSize()) {
+        if (alerts.isEmpty()) item {
+            Text("✓ საშიში მაჩვენებლები არ ფიქსირდება", color = Green, fontSize = 13.sp, modifier = Modifier.padding(bottom = 10.dp))
+        }
+        items(alerts) { a ->
+            val c = if (a.critical) Red else Acc
+            Box2(Modifier.padding(bottom = 10.dp), border = c) {
+                Text((if (a.critical) "⛔ " else "⚠ ") + a.title, color = c, fontWeight = FontWeight.Bold)
+                Text(a.text, color = Tx, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+                if (Ai.ENDPOINT.isNotEmpty()) TextButton(onClick = { onAsk("გაფრთხილება: ${a.title}. რას ნიშნავს და რა გავაკეთო?") }) {
+                    Text("ჰკითხე AI მრჩეველს")
+                }
+            }
+        }
         items(shown.chunked(2)) { pair ->
             Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 pair.forEach { r ->
@@ -367,5 +409,58 @@ fun HistoryTab(vm: Vm) {
             }
         }
         item { TextButton(onClick = { vm.clearHistory() }, modifier = Modifier.fillMaxWidth()) { Text("ისტორიის გასუფთავება", color = Mut) } }
+    }
+}
+
+@Composable
+fun AiTab(vm: Vm) {
+    var text by remember { mutableStateOf("") }
+    val state = rememberLazyListState()
+    LaunchedEffect(vm.chat.size, vm.aiBusy) {
+        if (vm.chat.isNotEmpty()) state.animateScrollToItem(vm.chat.size - 1)
+    }
+    if (Ai.ENDPOINT.isEmpty()) {
+        Text("AI მრჩეველი ჯერ არ არის მიერთებული სერვერთან.", color = Mut)
+        return
+    }
+    Column(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = state) {
+            if (vm.chat.isEmpty()) item {
+                Text(
+                    "დამისვი კითხვა მანქანის ხარვეზზე. თუ სკანირება გაკეთებული გაქვს, ნაპოვნ კოდებს და მონაცემებს ვხედავ.",
+                    color = Mut, lineHeight = 22.sp
+                )
+                if (vm.codes.isNotEmpty() || vm.pending.isNotEmpty())
+                    OutlinedButton(
+                        onClick = { vm.ask("ამიხსენი ნაპოვნი კოდები და მითხარი, რა შევამოწმო ჯერ.") },
+                        modifier = Modifier.padding(top = 12.dp)
+                    ) { Text("ამიხსენი ნაპოვნი კოდები") }
+            }
+            items(vm.chat) { msg ->
+                val me = msg.first == "user"
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    horizontalArrangement = if (me) Arrangement.End else Arrangement.Start
+                ) {
+                    Surface(
+                        color = if (me) Color(0xFF3A2A08) else CardC,
+                        shape = RoundedCornerShape(16.dp), modifier = Modifier.widthIn(max = 300.dp)
+                    ) { Text(msg.second, color = Tx, fontSize = 15.sp, lineHeight = 21.sp, modifier = Modifier.padding(12.dp)) }
+                }
+            }
+            if (vm.aiBusy) item { Text("მრჩეველი ფიქრობს…", color = Mut, fontSize = 13.sp) }
+        }
+        vm.aiLeft?.let {
+            Text("დღეს დარჩენილია $it კითხვა", color = Mut, fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = text, onValueChange = { if (it.length <= 500) text = it },
+                modifier = Modifier.weight(1f), placeholder = { Text("კითხვა მანქანაზე…") },
+                maxLines = 3, enabled = !vm.aiBusy
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { vm.ask(text); text = "" }, enabled = !vm.aiBusy && text.isNotBlank()) { Text("➤") }
+        }
     }
 }
